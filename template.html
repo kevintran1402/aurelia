@@ -70,7 +70,7 @@
       }
       .h-stage::before {
         content: ""; position: absolute; inset: 0; z-index: 41; pointer-events: none;
-        opacity: 0.05; mix-blend-mode: overlay;
+        opacity: 0.04;
         background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
       }
       .strip {
@@ -108,9 +108,12 @@
       .panel img.pimg {
         position: absolute; inset: 0; z-index: 0;
         width: 100%; height: 100%; object-fit: cover;
-        will-change: transform;
+        backface-visibility: hidden;
         /* One shared grade on every photograph so frames shot at
-           different moments carry the same dusk light. */
+           different moments carry the same dusk light. No
+           will-change here: promoting all 20 full-screen photos
+           at once exhausts GPU memory and makes scrolling judder
+           — only the strip itself stays promoted. */
         filter: saturate(0.94) contrast(1.05) brightness(0.99);
       }
       .panel + .panel img.pimg {
@@ -239,8 +242,12 @@
         content: ""; position: absolute; left: 50%; top: 50%;
         width: 36px; height: 36px; margin: -18px 0 0 -18px; border-radius: 50%;
         border: 1px solid rgba(220, 192, 138, 0.9);
-        animation: hsPulse 2.8s ease-out infinite; pointer-events: none;
+        pointer-events: none;
       }
+      /* The pulse runs only on the frame the camera is inside —
+         twenty-odd rings animating at once, most of them
+         off-screen, was a steady drain on the scroll frame. */
+      .panel.is-live .hotspot::before { animation: hsPulse 2.8s ease-out infinite; }
       @keyframes hsPulse {
         0% { transform: scale(0.42); opacity: 0; }
         35% { opacity: 0.9; }
@@ -289,6 +296,15 @@
       .room-card .rc-close:hover, .room-card .rc-close:focus-visible { color: var(--gold-soft); }
 
       /* ---------- Floor plan panel ---------- */
+      /* The plan panel carries NO full-screen photograph of its
+         own: the cutaway lives only inside .plan-view below.
+         A second copy behind it (the old backdrop) stacked the
+         same model on top of itself on desktop and read as a
+         messy double image — the panel now sits on a plain deep
+         backdrop so the framed plan is the single picture. */
+      .panel.plan-panel {
+        background: radial-gradient(ellipse 90% 70% at 50% 38%, #12263f 0%, #0a1a33 62%, #060f1e 100%);
+      }
       .plan-wrap {
         position: absolute; inset: 0; z-index: 2;
         display: flex; flex-direction: column; justify-content: flex-end;
@@ -470,7 +486,7 @@
          (hotspots, plan, form) keeps working. */
       @media (prefers-reduced-motion: reduce) {
         html { scroll-behavior: auto; }
-        .hotspot::before { animation: none; opacity: 0.7; transform: scale(0.9); }
+        .hotspot::before, .panel.is-live .hotspot::before { animation: none; opacity: 0.7; transform: scale(0.9); }
         .scroll-cue { animation: none; }
       }
       body.reduced .h-track { height: auto; }
@@ -707,8 +723,7 @@
             </section>
 
             <!-- 11 · Floor plan -->
-            <section class="panel" data-name="THE FLOOR PLAN" data-opx="50" data-opy="50">
-              <img class="pimg" src="assets/img-11.webp" alt="" aria-hidden="true" style="filter:brightness(0.55);" />
+            <section class="panel plan-panel" data-name="THE FLOOR PLAN" data-opx="50" data-opy="50">
               <div class="plan-wrap">
                 <div class="plan-view" id="planView">
                   <img id="planMain" src="assets/img-11.webp" alt="Photorealistic cutaway model of the penthouse floor, with real materials and evening light" />
@@ -1071,15 +1086,23 @@
           var img = panel.querySelector("img.pimg");
           if (!img) return;
           if (img.complete && img.naturalWidth) layoutPanel(panel);
-          else img.addEventListener("load", function () { layoutPanel(panel); render(); });
+          else img.addEventListener("load", function () { layoutPanel(panel); if (curPos >= 0) render(curPos); });
         });
 
         var lastLive = -1;
-        var ticking = false;
-        function render() {
-          ticking = false;
+        /* Smoothed camera: the strip no longer maps scrollY 1:1
+           (every wheel notch and touch flick landed as a visible
+           jolt). The camera now chases the scroll position with a
+           damped lerp on a continuous rAF loop, so the sideways
+           move glides and settles instead of stepping. */
+        var curPos = -1; /* camera position, in panel units */
+        var rafRunning = false;
+        function targetPos() {
           var p = Math.max(0, Math.min(1, window.scrollY / maxScroll()));
-          var pos = p * (N - 1); /* 0 .. N-1 across the panorama */
+          return p * (N - 1); /* 0 .. N-1 across the panorama */
+        }
+        function render(pos) {
+          var p = pos / (N - 1);
           var vw = window.innerWidth;
           strip.style.transform = "translate3d(" + (-pos * vw * STEP).toFixed(1) + "px, 0, 0)";
           if (bar) bar.style.transform = "scaleX(" + p.toFixed(4) + ")";
@@ -1100,8 +1123,14 @@
               hs.style.opacity = String(hsO);
               var bx = hs.getAttribute("data-bx"), by = hs.getAttribute("data-by");
               if (bx === null || by === null) return;
-              hs.style.left = (cx + (parseFloat(bx) - cx) * IMG_SCALE + parseFloat(tx)).toFixed(1) + "px";
-              hs.style.top = (cy + (parseFloat(by) - cy) * IMG_SCALE).toFixed(1) + "px";
+              /* Move by transform, never left/top: left/top writes
+                 force layout on every hotspot every frame, which
+                 was a main source of scroll judder. The base
+                 left/top set by layoutPanel stay untouched; the
+                 per-frame drift is a pure compositor transform. */
+              var dx = (parseFloat(bx) - cx) * (IMG_SCALE - 1) + parseFloat(tx);
+              var dy = (parseFloat(by) - cy) * (IMG_SCALE - 1);
+              hs.style.transform = "translate3d(" + dx.toFixed(1) + "px, " + dy.toFixed(1) + "px, 0)";
             });
             var ui = panel.querySelector(".panel-ui, .hero-text, .plan-wrap, .view-wrap");
             if (ui) {
@@ -1123,12 +1152,33 @@
             if (count) count.textContent = pad(live + 1) + " / " + N + " — " + panels[live].getAttribute("data-name");
           }
         }
-        window.addEventListener("scroll", function () {
-          if (!ticking) { ticking = true; requestAnimationFrame(render); }
-        }, { passive: true });
-        window.addEventListener("resize", function () { layoutAll(); render(); });
+        function frame() {
+          var t = targetPos();
+          if (curPos < 0) curPos = t;
+          var d = t - curPos;
+          if (Math.abs(d) < 0.0004) {
+            curPos = t;
+            render(curPos);
+            rafRunning = false;
+            return;
+          }
+          curPos += d * 0.16;
+          render(curPos);
+          requestAnimationFrame(frame);
+        }
+        function kick() {
+          if (!rafRunning) { rafRunning = true; requestAnimationFrame(frame); }
+        }
+        window.addEventListener("scroll", kick, { passive: true });
+        window.addEventListener("resize", function () {
+          layoutAll();
+          if (curPos < 0) curPos = targetPos();
+          render(curPos);
+          kick();
+        });
         layoutAll();
-        render();
+        curPos = targetPos();
+        render(curPos);
       })();
     </script>
   </body>
